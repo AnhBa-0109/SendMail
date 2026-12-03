@@ -18,5 +18,8 @@
     "@types/nodemailer": "^7.0.0",
     "@vercel/node": "^5.0.0",
     "typescript": "^5.9.0"
-  }
+  },
+  "overrides": {
+  "jwks-rsa": "3.2.0"
+}
 }
