@@ -3,7 +3,8 @@ import { after, before, test } from "node:test";
 import { FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
 import sendEndpoint from "../api/send-code";
 import verifyEndpoint from "../api/verify-code";
-import { ApiError } from "../lib/http";
+import * as firebase from "../lib/firebase";
+import { ApiError, withPost } from "../lib/http";
 import { sendCode, verifyCode } from "../lib/verification";
 
 const identity = { uid: "account", email: "listener@example.test" };
@@ -145,21 +146,34 @@ test("expiry deletes the challenge while the rolling hourly quota is retained", 
   });
 });
 
-test("both routes respond with JSON for wrong methods and missing credentials", async () => {
+async function callEndpoint(
+  endpoint: typeof sendEndpoint,
+  method: string,
+  requestHeaders: Record<string, string> = {},
+) {
+  const headers = new Map<string, string>();
+  let status: number | undefined;
+  let body: Document | undefined;
+  const response = {
+    setHeader: (name: string, value: string) => headers.set(name, value),
+    status: (value: number) => { status = value; return response; },
+    json: (value: Document) => { body = value; },
+  };
+  await endpoint(
+    { method, headers: requestHeaders } as Parameters<typeof endpoint>[0],
+    response as unknown as Parameters<typeof endpoint>[1],
+  );
+  return { status, body, headers };
+}
+
+test("both routes respond with JSON for wrong methods and missing credentials", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
   for (const endpoint of [sendEndpoint, verifyEndpoint]) {
     for (const [method, expectedStatus, expectedError] of [
       ["GET", 405, "METHOD_NOT_ALLOWED"],
       ["POST", 401, "UNAUTHENTICATED"],
     ] as const) {
-      const headers = new Map<string, string>();
-      let status: number | undefined;
-      let body: Document | undefined;
-      const response = {
-        setHeader: (name: string, value: string) => headers.set(name, value),
-        status: (value: number) => { status = value; return response; },
-        json: (value: Document) => { body = value; },
-      };
-      await endpoint({ method, headers: {} } as Parameters<typeof endpoint>[0], response as unknown as Parameters<typeof endpoint>[1]);
+      const { status, body, headers } = await callEndpoint(endpoint, method);
       assert.equal(status, expectedStatus);
       assert.equal(body?.error, expectedError);
       assert.equal(body?.ok, false);
@@ -167,4 +181,66 @@ test("both routes respond with JSON for wrong methods and missing credentials", 
       assert.equal(headers.get("Allow"), method === "GET" ? "POST" : undefined);
     }
   }
+  assert.equal(log.mock.callCount(), 0);
+});
+
+test("500 responses log the failed step and redact sensitive data from the original error", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const token = "test-request-token";
+  const smtpPassword = "test-app-password";
+  const privateKey = "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----";
+  const oldPassword = process.env.GMAIL_APP_PASSWORD;
+  process.env.GMAIL_APP_PASSWORD = smtpPassword;
+  t.after(() => {
+    if (oldPassword === undefined) delete process.env.GMAIL_APP_PASSWORD;
+    else process.env.GMAIL_APP_PASSWORD = oldPassword;
+  });
+
+  const { db } = fakeFirestore();
+  const send = withPost((_request, setStep) => sendCode(db, identity, async (email, code) => {
+    throw Object.assign(
+      new Error(`SMTP refused ${email} with OTP=${code}, token=${token}, password=${smtpPassword}, key=${privateKey}`),
+      { name: "SmtpError", code: "EAUTH" },
+    );
+  }, setStep));
+  const mailFailure = await callEndpoint(send, "POST", { authorization: `Bearer ${token}` });
+  assert.equal(mailFailure.status, 500);
+  assert.equal(mailFailure.body?.error, "EMAIL_SEND_FAILED");
+
+  const failedDb = fakeFirestore().db;
+  t.mock.method(failedDb, "runTransaction", async () => {
+    throw Object.assign(new Error("Firestore unavailable"), { code: 14 });
+  });
+  const verify = withPost(async (_request, setStep) => {
+    await verifyCode(failedDb, identity, "123456", setStep);
+    return {};
+  });
+  const transactionFailure = await callEndpoint(verify, "POST");
+  assert.equal(transactionFailure.status, 500);
+  assert.equal(transactionFailure.body?.error, "INTERNAL_ERROR");
+
+  t.mock.method(firebase, "getFirebaseAuth", () => ({
+    async verifyIdToken(idToken: string) {
+      throw Object.assign(new Error(`Auth unavailable for ${idToken}`), { code: "auth/internal-error" });
+    },
+  }));
+  const authFailure = await callEndpoint(sendEndpoint, "POST", { authorization: `Bearer ${token}` });
+  assert.equal(authFailure.status, 500);
+  assert.equal(authFailure.body?.error, "INTERNAL_ERROR");
+
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+    [{
+      step: "send-mail",
+      name: "SmtpError",
+      code: "EAUTH",
+      message: "SMTP refused [REDACTED] with OTP=[REDACTED], token=[REDACTED], password=[REDACTED], key=[REDACTED]",
+    }],
+    [{ step: "firestore-transaction", name: "Error", code: 14, message: "Firestore unavailable" }],
+    [{
+      step: "verifyIdToken",
+      name: "Error",
+      code: "auth/internal-error",
+      message: "Auth unavailable for [REDACTED]",
+    }],
+  ]);
 });

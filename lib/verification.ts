@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
 import type { EmailIdentity } from "./auth";
 import { generateCode, hashCode, matchesCode } from "./code";
-import { ApiError } from "./http";
+import { ApiError, type SetErrorStep } from "./http";
 
 const expiresInSeconds = 600;
 const resendAfterSeconds = 60;
@@ -29,15 +29,19 @@ export async function sendCode(
   db: Firestore,
   identity: EmailIdentity,
   sendEmail: (email: string, code: string) => Promise<void>,
+  setStep?: SetErrorStep,
 ) {
   const { uid, email } = identity;
   const user = db.collection("users").doc(uid);
   const challenge = db.collection("emailVerifications").doc(uid);
   const limits = db.collection("emailVerificationLimits").doc(uid);
+  setStep?.("generate-code");
   const deliveryId = randomUUID();
   const code = generateCode();
+  setStep?.("hash-code", code);
   const codeHash = hashCode(identity, code);
 
+  setStep?.("firestore-transaction");
   await db.runTransaction(async (tx) => {
     const [userSnapshot, limitSnapshot] = await tx.getAll(user, limits);
     if (userSnapshot.get("emailVerified") === true) throw new ApiError("ALREADY_VERIFIED");
@@ -70,9 +74,10 @@ export async function sendCode(
     });
   });
 
+  setStep?.("send-mail");
   try {
     await sendEmail(email, code);
-  } catch {
+  } catch (error) {
     try {
       await db.runTransaction(async (tx) => {
         const snapshot = await tx.get(limits);
@@ -83,10 +88,11 @@ export async function sendCode(
     } catch {
       // A temporary Firestore failure leaves the reservation protected by its lease.
     }
-    throw new ApiError("EMAIL_SEND_FAILED");
+    throw new ApiError("EMAIL_SEND_FAILED", {}, { cause: error });
   }
 
   const sentAt = Date.now();
+  setStep?.("firestore-transaction");
   await db.runTransaction(async (tx) => {
     const snapshot = await tx.get(limits);
     if (snapshot.get("pending.id") !== deliveryId) throw new ApiError("INTERNAL_ERROR");
@@ -105,12 +111,19 @@ export async function sendCode(
   return { expiresInSeconds, resendAfterSeconds };
 }
 
-export async function verifyCode(db: Firestore, identity: EmailIdentity, code: string): Promise<void> {
+export async function verifyCode(
+  db: Firestore,
+  identity: EmailIdentity,
+  code: string,
+  setStep?: SetErrorStep,
+): Promise<void> {
   const { uid, email } = identity;
   const challenge = db.collection("emailVerifications").doc(uid);
   const user = db.collection("users").doc(uid);
+  setStep?.("hash-code", code);
   const suppliedHash = hashCode(identity, code);
 
+  setStep?.("firestore-transaction");
   const failure = await db.runTransaction(async (tx) => {
     const snapshot = await tx.get(challenge);
     const record = snapshot.data() as Challenge | undefined;

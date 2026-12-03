@@ -3,8 +3,9 @@ import { getDatabase } from "../lib/firebase";
 import { ApiError, withPost } from "../lib/http";
 import { verifyCode } from "../lib/verification";
 
-export default withPost(async (request) => {
-  const identity = await requireEmailIdentity(request);
+export default withPost(async (request, setStep) => {
+  const identity = await requireEmailIdentity(request, setStep);
+  setStep("validate-code", identity.email);
   const contentType = request.headers["content-type"]?.split(";")[0].trim().toLowerCase();
   if (contentType !== "application/json") throw new ApiError("INVALID_FORMAT");
 
@@ -17,6 +18,7 @@ export default withPost(async (request) => {
   if (typeof code !== "string" || code.length !== 6 || !/^[0-9]{6}$/.test(code)) {
     throw new ApiError("INVALID_FORMAT");
   }
-  await verifyCode(getDatabase(), identity, code);
+  setStep("getDatabase", code);
+  await verifyCode(getDatabase(), identity, code, setStep);
   return {};
 });
