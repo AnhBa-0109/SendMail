@@ -1,0 +1,6 @@
+node_modules/
+.test-build/
+.vercel/
+.env
+.env.*
+!.env.example

@@ -1,0 +1,40 @@
+rules_version = '2';
+
+// users/{uid}: uid và email là tùy chọn; emailVerified và emailVerifiedAt do backend quản lý.
+// emailVerifications/{uid} và emailVerificationLimits/{uid} chỉ dành cho Admin SDK.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /emailVerifications/{doc} {
+      allow read, write: if false;
+    }
+
+    match /emailVerificationLimits/{doc} {
+      allow read, write: if false;
+    }
+
+    match /users/{uid} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+
+      function isValidUser() {
+        let data = request.resource.data;
+        let email = data.get('email', '');
+        return data.get('uid', uid) == uid && email is string && email.size() <= 320;
+      }
+
+      // Ghép điều kiện này vào rules hiện tại nếu app có thêm quyền trên users.
+      function keepsVerificationFields() {
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return !changed.hasAny(['emailVerified', 'emailVerifiedAt']) &&
+            (resource.data.get('emailVerified', false) != true || !changed.hasAny(['email']));
+      }
+
+      allow get: if isOwner();
+      allow create: if isOwner() && isValidUser() &&
+          !request.resource.data.keys().hasAny(['emailVerified', 'emailVerifiedAt']);
+      allow update: if isOwner() && isValidUser() && keepsVerificationFields();
+      allow list, delete: if false;
+    }
+  }
+}
